@@ -1,0 +1,131 @@
+name: Render ong noi sieu trom (toan bo video)
+on:
+  workflow_dispatch:
+    inputs:
+      fps:
+        description: "Khung hinh moi giay"
+        type: choice
+        options: ["30", "24", "60"]
+        default: "30"
+      chunk_frames:
+        description: "So khung moi may (tu tang neu vuot 20 may)"
+        default: "768"
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      total: ${{ steps.p.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - name: Check files and split into chunks
+        id: p
+        env:
+          FPS: ${{ inputs.fps }}
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          set -euo pipefail
+          for f in engine/film.py engine/rend.py engine/geo.py engine/char.py engine/cast.py engine/sets.py engine/act1.py engine/scenes.py engine/scenes2.py engine/assets/base.npz engine/assets/mats.json engine/assets/env.npy engine/assets/tex/sky.png engine/assets/tex/kite.png engine/assets/tex/lower.png audio/mix.m4a; do
+            test -s "$f" || { echo "::error::Thieu file $f trong project.zip"; exit 1; }
+          done
+          TOTAL=$(python3 engine/film.py --count --fps "$FPS")
+          python3 - "$TOTAL" "$CHUNK" >> "$GITHUB_OUTPUT" <<'PY'
+          import sys, json
+          total, chunk = int(sys.argv[1]), max(1, int(sys.argv[2]))
+          chunk = max(chunk, -(-total // 20))
+          jobs = [{"id": "%03d" % i, "start": s, "end": min(s + chunk, total)} for i, s in enumerate(range(0, total, chunk))]
+          print("matrix=" + json.dumps({"include": jobs}))
+          print("total=%d" % total)
+          PY
+          cat "$GITHUB_OUTPUT"
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install software OpenGL and Python packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1 libgles2 libx11-6
+          pip install --no-cache-dir numpy==2.5.5 moderngl==5.13.0 pillow==13.0.0 || { echo "Thu lai lan 2"; sleep 15; pip install --no-cache-dir numpy==2.5.5 moderngl==5.13.0 pillow==13.0.0; }
+      - name: Render frames ${{ matrix.start }} - ${{ matrix.end }}
+        env:
+          FPS: ${{ inputs.fps }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+          ID: ${{ matrix.id }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -uo pipefail
+          mkdir -p chunks
+          python engine/film.py --start "$START" --end "$END" --fps "$FPS" --out "chunks/$ID.mp4" > render.log 2>&1 &
+          PID=$!
+          tail -f --pid=$PID render.log | grep --line-buffered -E "^FRAME" &
+          wait $PID; RC=$?
+          if [ "$RC" -ne 0 ]; then echo "::error::Render loi (ma $RC)"; tail -25 render.log; exit 1; fi
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=nk=1:nw=1 "chunks/$ID.mp4" | head -1)
+          if [ "$N" -ne $((END-START)) ]; then echo "::error::Thieu khung: co $N, can $((END-START))"; tail -25 render.log; exit 1; fi
+          ls -la chunks
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.id }}
+          path: chunks/${{ matrix.id }}.mp4
+          if-no-files-found: error
+          retention-days: 1
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Join, add voice and sound effects, check
+        env:
+          FPS: ${{ inputs.fps }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+        run: |
+          set -euo pipefail
+          for f in $(ls chunks/*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          cat list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy joined.mp4
+          count() { ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=nk=1:nw=1 "$1" | head -1; }
+          N=$(count joined.mp4)
+          if [ "$N" -ne "$TOTAL" ]; then echo "::error::Ghep duoc $N khung, can $TOTAL"; exit 1; fi
+          mkdir -p out
+          ffmpeg -y -v error -i joined.mp4 -i audio/mix.m4a -map 0:v -map 1:a -c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -movflags +faststart out/tmp.mp4
+          mv out/tmp.mp4 out/ong_noi_sieu_trom.mp4
+          M=$(count out/ong_noi_sieu_trom.mp4)
+          python3 -c "import sys; a,b=map(int,sys.argv[1:]); print('Khung cuoi:',b,'/',a); abs(a-b)>2 and print('::warning::Lech so khung')" "$TOTAL" "$M"
+          ffprobe -v error -show_entries stream=codec_type,width,height,duration -of compact out/ong_noi_sieu_trom.mp4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video-ong-noi-sieu-trom
+          path: out/ong_noi_sieu_trom.mp4
+          if-no-files-found: warn
